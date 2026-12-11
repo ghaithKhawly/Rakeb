@@ -10,8 +10,10 @@ import type {
 } from "../../../types/navigation";
 import {
   AVAILABILITY_COST_COEFF,
+  MIN_EDGE_COST,
   TRANSFER_EXP_COEFF,
   TRANSFER_EXP_RATE,
+  TRANSFER_FREE_COUNT,
   TRANSFER_REF,
   WALK_DISTANCE_REF_M,
   WALK_EXP_COEFF,
@@ -132,16 +134,53 @@ export function parseStateKey(stateKey: string): NodeState {
   };
 }
 
-function computeCost(
+// A* requires non-negative edge weights; a negative edge on a bidirectional route is a
+// negative cycle and the search never settles. Floor every edge at MIN_EDGE_COST and fail
+// loudly on NaN/Infinity instead of letting it corrupt the heap ordering.
+export function computeCost(
   parts: RouteCostBreakdown,
   weights: RoutingWorkerPayload["config"]["weights"],
 ): number {
-  return (weights.speed * parts.speed)
+  const raw = (weights.speed * parts.speed)
     + (weights.crowding * parts.crowding)
     + (weights.price * parts.price)
     + (weights.transfer * parts.transfer)
     + (weights.walking * parts.walking)
     + (AVAILABILITY_COST_COEFF * parts.availability);
+
+  if (!Number.isFinite(raw)) {
+    throw new Error(`Routing edge cost is not finite: ${raw} parts=${JSON.stringify(parts)} weights=${JSON.stringify(weights)}`);
+  }
+
+  return Math.max(MIN_EDGE_COST, raw);
+}
+
+// Cumulative transfer penalty after `transferCount` bus-to-bus transfers:
+// 0 for the first TRANSFER_FREE_COUNT, then coeff * (exp(rate * (k - free)) - 1).
+export function cumulativeTransferPenalty(
+  transferCount: number,
+  coeff: number = TRANSFER_EXP_COEFF,
+  rate: number = TRANSFER_EXP_RATE,
+): number {
+  if (transferCount <= TRANSFER_FREE_COUNT) {
+    return 0;
+  }
+  return TRANSFER_REF * coeff * (Math.exp(rate * (transferCount - TRANSFER_FREE_COUNT)) - 1);
+}
+
+// Penalty charged on the single edge where transfer number `transfersAfter` happens.
+// Marginal so that summing over a trip telescopes to cumulativeTransferPenalty(total);
+// clamped at 0 so a misconfigured (negative) coeff/rate can never produce a negative edge.
+export function marginalTransferPenalty(
+  transfersAfter: number,
+  coeff: number = TRANSFER_EXP_COEFF,
+  rate: number = TRANSFER_EXP_RATE,
+): number {
+  return Math.max(
+    0,
+    cumulativeTransferPenalty(transfersAfter, coeff, rate)
+      - cumulativeTransferPenalty(transfersAfter - 1, coeff, rate),
+  );
 }
 
 function bucketKey(lat: number, lng: number, bucketSizeDeg: number): string {
@@ -332,10 +371,14 @@ export function buildBusEdge(
   const transferHappened = previousRouteId !== null
     && edge.route_id !== null
     && previousRouteId !== edge.route_id;
-  const transfersAfter = accumulatedBusTransferCount + (transferHappened ? 1 : 0);
-  const transferCost = TRANSFER_REF
-      * (config.transferExpCoeff ?? TRANSFER_EXP_COEFF)
-      * (Math.exp((config.transferExpRate ?? TRANSFER_EXP_RATE) * (transfersAfter - 2)) - 1);
+  // Only the edge that switches bus routes pays; riding along a route or boarding from a walk is free.
+  const transferCost = transferHappened
+    ? marginalTransferPenalty(
+      accumulatedBusTransferCount + 1,
+      config.transferExpCoeff ?? TRANSFER_EXP_COEFF,
+      config.transferExpRate ?? TRANSFER_EXP_RATE,
+    )
+    : 0;
 
   const availabilityRatio = typeof metrics?.availabilityRatio === "number"
     ? clamp(metrics.availabilityRatio, 0, 1)

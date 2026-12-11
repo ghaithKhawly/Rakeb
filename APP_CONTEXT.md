@@ -1,6 +1,6 @@
 # JR App Context (Single Source of Truth)
 
-Last updated: 2026-03-29
+Last updated: 2026-12-11
 Scope: Product + architecture + routing decisions for backend, graph pipeline, and client/server routing behavior.
 
 ## 1) Product Scope
@@ -101,3 +101,11 @@ For each future update, append an entry to the changelog below.
 - Added graph snapshot KMZ-hash versioning and version-aware route history reuse guard.
 - Added DB migrations for new preference and history metadata columns.
 - Implemented routing fallback chain: dynamic walking → precomputed walking → relaxed best-effort (loosened total walking + transfer cap) when strict attempts fail.
+
+### 2026-12-11 (Routing: transfer penalty negative-cycle fix)
+- Bug: `buildBusEdge` charged `coeff * (exp(rate * (k - 2)) - 1)` on every bus edge, which is negative for k < 2 (-0.399 at 0 transfers). Bus edges are bidirectional, so A->B->A on one route was a negative cycle whenever speed + crowding cost < 0.399 * transfer weight: always for the "Fewer Transfers" profile, and for the balanced profile on routes rated speed 5 / crowding 1. The search then exhausted the 220k-state budget ("Routing search budget exceeded"); routes that did return reported a negative `components.transfer`.
+- Transfer penalty is now charged only on the edge where a bus-to-bus route switch happens, as the marginal `max(0, f(k) - f(k-1))` with `f(k) = 0` for `k <= TRANSFER_FREE_COUNT` (2) and `coeff * (exp(rate * (k - 2)) - 1)` after. Riding along a route or boarding after a walk carries 0 transfer cost. Per-trip transfer cost telescopes to `f(total transfers)`, which matches section 6.
+- `computeCost` floors every edge at `MIN_EDGE_COST` (1e-4) and throws on NaN/Infinity, so A* edge weights are always strictly positive.
+- New constants `TRANSFER_FREE_COUNT` and `MIN_EDGE_COST` in `back/src/constants/routingConstants.ts` and `shared/routingConstants.ts`. Also added `AVAILABILITY_COST_COEFF` to the shared file, which had drifted. A Jest test now checks that both files export identical values.
+- `runWeightedAStar` moved from `routingWorker.ts` to `routingAStar.ts` so it can be tested in-process. `routingWorker.ts` is now only the `parentPort` wrapper.
+- Tests: `back/src/workers/__tests__/routingCost.test.ts`. Repro: `research/negative_cost_repro.mjs` (3/3 OK).
