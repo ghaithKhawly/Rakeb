@@ -1,5 +1,5 @@
 import { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import { graphCache } from "../../services/graphCache";
+import { graphCache, tryLockGraphWrites } from "../../services/graphCache";
 import type {
   CreateAdminRouteBody,
   CreateAdminRouteResponse,
@@ -23,6 +23,7 @@ const DRAWN_ROUTE_ACCESS_GAP_M = 400;
 const MIN_DISTINCT_ROUTE_POINT_DISTANCE_M = 5;
 const ROAD_SNAP_TIMEOUT_MS = 8000;
 const ROAD_SNAP_SOURCE = "osrm";
+const GRAPH_REBUILD_IN_PROGRESS_ERROR = "Graph rebuild in progress. Try again in a minute.";
 
 type DrawCoordinate = {
   lat: number;
@@ -263,7 +264,7 @@ export async function listBussesHandler(fastify: FastifyInstance, request: Fasti
   const query = request.query as GetBusesQuery;
   const client = await fastify.pg.connect();
   try {
-    const whereClauses: string[] = ["type = ANY($1::text[])"];
+    const whereClauses: string[] = ["type = ANY($1::text[])", "retired_at IS NULL"];
     const values: unknown[] = [MANAGED_TRANSIT_TYPES];
 
     if (query.name) {
@@ -358,6 +359,12 @@ export async function createAdminRouteHandler(
   try {
     await client.query("BEGIN");
 
+    if (!(await tryLockGraphWrites(client))) {
+      await client.query("ROLLBACK");
+      return reply.code(409).send({ error: GRAPH_REBUILD_IN_PROGRESS_ERROR });
+    }
+
+    // source = 'admin': kept across KMZ rebuilds and fed into transfer-node detection.
     const routeRes = await client.query(
       `
       INSERT INTO routes (
@@ -368,9 +375,10 @@ export async function createAdminRouteHandler(
         frequency_minutes,
         crowding_tendency,
         max_active_buses,
-        geom
+        geom,
+        source
       )
-      VALUES ($1, $2, $3, $4, NULL, 'medium', $5, ST_GeomFromText($6, 4326))
+      VALUES ($1, $2, $3, $4, NULL, 'medium', $5, ST_GeomFromText($6, 4326), 'admin')
       RETURNING id, name, type, avg_speed_kmh, base_price, frequency_minutes, crowding_tendency, max_active_buses, created_at
       `,
       [
@@ -539,7 +547,7 @@ export async function submitBusFeedbackHandler(
   const client = await fastify.pg.connect();
   try {
     const routeCheck = await client.query(
-      "SELECT id FROM routes WHERE id = $1 AND type = ANY($2::text[])",
+      "SELECT id FROM routes WHERE id = $1 AND type = ANY($2::text[]) AND retired_at IS NULL",
       [body.routeId, MANAGED_TRANSIT_TYPES],
     );
 
@@ -745,11 +753,20 @@ export async function deleteBusHandler(
   const client = await fastify.pg.connect();
   const query = request.query as DeleteBusQuery;
   try {
+    await client.query("BEGIN");
+    if (!(await tryLockGraphWrites(client))) {
+      await client.query("ROLLBACK");
+      return reply.code(409).send({ error: GRAPH_REBUILD_IN_PROGRESS_ERROR });
+    }
     await client.query("DELETE FROM routes WHERE type = ANY($1::text[]) AND id = $2", [MANAGED_TRANSIT_TYPES, query.id]);
+    await client.query("COMMIT");
     if (query.invalidateGraph ?? true) {
       graphCache.invalidate();
     }
     return { message: "Transit route deleted successfully" };
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
   } finally {
     client.release();
   }
@@ -768,11 +785,20 @@ export async function deleteBussesHandler(
   const client = await fastify.pg.connect();
   const query = request.query as DeleteBusesQuery;
   try {
+    await client.query("BEGIN");
+    if (!(await tryLockGraphWrites(client))) {
+      await client.query("ROLLBACK");
+      return reply.code(409).send({ error: GRAPH_REBUILD_IN_PROGRESS_ERROR });
+    }
     await client.query("DELETE FROM routes WHERE type = ANY($1::text[]) ", [MANAGED_TRANSIT_TYPES]);
+    await client.query("COMMIT");
     if (query.invalidateGraph ?? true) {
       graphCache.invalidate();
     }
     return { message: "Transit routes deleted successfully" };
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
   } finally {
     client.release();
   }

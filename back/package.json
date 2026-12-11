@@ -9,7 +9,8 @@
     "test:nlp": "tsx src/scripts/test-nlp.ts",
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
-    "start": "tsx src/index.ts"
+    "start": "tsx src/index.ts",
+    "verify:rebuild": "node src/scripts/verify-rebuild-preserves-data.mjs"
   },
   "keywords": [],
   "author": "",

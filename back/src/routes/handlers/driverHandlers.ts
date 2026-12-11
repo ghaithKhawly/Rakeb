@@ -42,7 +42,7 @@ export async function checkInDriverHandler(
     }
 
     const routeRes = await client.query<{ id: number; max_active_buses: number }>(
-      "SELECT id, max_active_buses FROM routes WHERE id = $1 AND type IN ('bus', 'microbus')",
+      "SELECT id, max_active_buses FROM routes WHERE id = $1 AND type IN ('bus', 'microbus') AND retired_at IS NULL",
       [body.routeId],
     );
 

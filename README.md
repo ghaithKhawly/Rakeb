@@ -54,10 +54,17 @@ Routing runs **A\* over a transit graph** inside a Node `worker_thread`, so a
 heavy query never blocks the Fastify event loop.
 
 **Graph cache.** The graph is held in memory as an immutable snapshot, versioned
-by the **hash of the source KMZ**. Rebuilds swap the snapshot atomically — during
-a rebuild the old graph keeps serving traffic, so there is no routing outage.
-Cached route history is reused only while `graphVersion` is unchanged; if the
-KMZ changed, the route is recomputed rather than served stale.
+by the **hash of the source KMZ** plus a fingerprint of the active route set.
+The builder stages the new graph and swaps it into the DB in one transaction;
+the API keeps serving the old snapshot until the new one has loaded, and keeps
+it if the rebuild fails. Cached route history is reused only while
+`graphVersion` is unchanged; if the KMZ changed, the route is recomputed rather
+than served stale.
+
+**Rebuilds keep collected data.** Routes keep their ids across rebuilds
+(`routes.source_key`). Routes dropped from the KMZ are retired, not deleted, so
+feedback, live metrics, driver availability and sessions survive. Admin-drawn
+routes are kept and joined to the KMZ network at the next rebuild.
 
 **Cost model.** Preference-driven rather than one fixed global objective:
 
@@ -142,13 +149,21 @@ npm start                 # expo start --lan
 Build the routing graph from KMZ:
 
 ```bash
-python script/build_graph_from_kmz.py          # canonical builder
-python script/build_graph_h3_transit_network.py  # H3-indexed variant
+# canonical builder; reads DATABASE_URL (or pass --dbname/--user/--host)
+python script/build_graph_from_kmz.py script/busses.kmz
+python script/build_graph_h3_transit_network.py  # H3-indexed variant (appends, does not dedupe)
 python script/benchmark_routing_models.py      # compare builders
 ```
 
 The KMZ builder is the canonical one. **A rebuild is mandatory whenever the KMZ
-changes** — the graph version key is derived from the KMZ hash.
+changes** — the graph version key is derived from the KMZ hash. Start the API
+once after upgrading so `back/src/db/setup.ts` adds the columns the builder needs.
+
+Check that a rebuild leaves collected data alone (run on a quiet DB):
+
+```bash
+cd back && npm run verify:rebuild -- --seed
+```
 
 ### Tests
 

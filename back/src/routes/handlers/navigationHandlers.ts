@@ -517,12 +517,13 @@ export async function invalidateGraphCacheHandler(
   }
 
   if (wait) {
-    await graphCache.invalidateAndRebuild(fastify, true);
-    return { message: "Graph invalidated, rebuilt, and cache refreshed" };
+    await graphCache.rebuild(fastify, true);
+    return { message: "Graph rebuilt and cache refreshed" };
   }
 
-  void graphCache.invalidateAndRebuild(fastify, false);
-  return reply.code(202).send({ message: "Graph invalidated; rebuild started in background" });
+  // Failures are recorded in GET /graph/cache (rebuild.lastError); the current graph keeps serving.
+  void graphCache.rebuild(fastify, false);
+  return reply.code(202).send({ message: "Graph rebuild started in background; the current graph keeps serving until it finishes" });
 }
 
 export async function getGraphHandler(

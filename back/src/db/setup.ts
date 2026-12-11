@@ -159,6 +159,47 @@ export async function setupDatabase(fastify: FastifyInstance) {
       CREATE INDEX IF NOT EXISTS idx_routes_geom ON routes USING GIST (geom);
     `);
 
+    // Stable route identity across graph rebuilds.
+    // - source: 'kmz' (owned by script/build_graph_from_kmz.py) or 'admin' (drawn in the
+    //   dashboard). NULL = created before this column existed; the next KMZ build adopts
+    //   rows whose name matches a placemark and marks the rest 'admin'.
+    // - source_key: stable KMZ identity, e.g. 'kmz:<placemark name>' ('#2', '#3' for
+    //   repeated names). The builder upserts by it, so route ids never change.
+    // - retired_at: set when a KMZ route disappears from the KMZ. The row is kept so
+    //   feedback, metrics, availability and driver sessions survive.
+    await client.query(`
+      ALTER TABLE routes ADD COLUMN IF NOT EXISTS source VARCHAR(10);
+      ALTER TABLE routes ADD COLUMN IF NOT EXISTS source_key TEXT;
+      ALTER TABLE routes ADD COLUMN IF NOT EXISTS retired_at TIMESTAMPTZ;
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_routes_source_key ON routes (source_key);
+      DO $$
+      BEGIN
+        IF NOT EXISTS (
+          SELECT 1 FROM pg_constraint WHERE conname = 'chk_routes_source'
+        ) THEN
+          ALTER TABLE routes
+          ADD CONSTRAINT chk_routes_source
+          CHECK (source IS NULL OR source IN ('kmz', 'admin'));
+        END IF;
+      END $$;
+    `);
+
+    // One row per successful graph build; the latest row's KMZ hash is the base of graphVersion.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS graph_builds (
+        id SERIAL PRIMARY KEY,
+        kmz_sha256 TEXT NOT NULL,
+        kmz_files TEXT[] NOT NULL,
+        kmz_route_count INTEGER NOT NULL,
+        admin_route_count INTEGER NOT NULL,
+        inserted_route_ids INTEGER[] NOT NULL DEFAULT '{}',
+        retired_route_ids INTEGER[] NOT NULL DEFAULT '{}',
+        node_count INTEGER NOT NULL,
+        edge_count INTEGER NOT NULL,
+        built_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+
     // Edges table
     await client.query(`
       CREATE TABLE IF NOT EXISTS edges (
